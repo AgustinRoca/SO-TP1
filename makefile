@@ -1,37 +1,31 @@
-CC=gcc
-CFLAGS=-Wall -pedantic -lrt -lpthread -std=c99 -lm
-SOURCES=src/application.c src/utils/utils.c
-OBJECTS=$(SOURCES:.c=.o)
-EXECUTABLE=solve
+CC = gcc
+CFLAGS = -Wall -pedantic -std=c99
+LDLIBS = -lrt -lpthread -lm
 
-all: application slave view
+HEADERS = $(wildcard src/*.h src/utils/*.h)
 
-application: compile $(OBJECTS)
-	$(CC) $(OBJECTS) -o $(EXECUTABLE) $(CFLAGS)
+all: solve src/slave src/view
 
-slave: src/slave.o src/utils/utils.o
-	$(CC) src/slave.o src/utils/utils.o -o src/slave $(CFLAGS)
+solve: src/application.o src/utils/utils.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
-view: src/view.o src/utils/utils.o
-	$(CC) src/view.o src/utils/utils.o -o src/view $(CFLAGS)
+src/slave: src/slave.o src/utils/utils.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
-compile: $(SOURCES)
+src/view: src/view.o src/utils/utils.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDLIBS)
 
-src/application.o:
-	$(CC) -c src/application.c -o src/application.o $(CFLAGS)
-
-src/slave.o:
-	$(CC) -c src/slave.c -o src/slave.o $(CFLAGS)
-
-src/utils/utils.o:
-	$(CC) -c src/utils/utils.c -o src/utils/utils.o $(CFLAGS)
-
-src/view.o:
-	$(CC) -c src/view.c -o src/view.o $(CFLAGS)
+%.o: %.c $(HEADERS)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm $(OBJECTS) src/view.o src/view src/slave.o src/slave ${EXECUTABLE}
+	rm -f src/*.o src/utils/*.o solve src/slave src/view solve_output.txt
 	rm -f /tmp/tp1SlavePipe*
+
+test: all
+	sh test.sh
 
 install:
 	apt-get install minisat
+
+.PHONY: all clean test install
