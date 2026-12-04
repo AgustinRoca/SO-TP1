@@ -170,12 +170,14 @@ void initializeViewStruct(ViewStruct *viewStruct, long unsigned pid) {
         shutdown(viewStruct, ERROR_MMAP_FAIL);
     }
 
+    viewStruct->satShmSize = sizeof(long);
     viewStruct->filesSize = *((long*) viewStruct->satShmMap);
     viewStruct->satShmMap = mremap(viewStruct->satShmMap, sizeof(long), sizeof(long) + viewStruct->filesSize * sizeof(SatStruct), MREMAP_MAYMOVE);
     if (viewStruct->satShmMap == MAP_FAILED) {
         perror("Could not expand shared memory map");
         shutdown(viewStruct, ERROR_MREMAP_FAIL);
     }
+    viewStruct->satShmSize = sizeof(long) + viewStruct->filesSize * sizeof(SatStruct);
     viewStruct->satStructs = (SatStruct*) (viewStruct->satShmMap + sizeof(long));
 
     //Open shared semaphore
