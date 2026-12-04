@@ -188,9 +188,14 @@ void terminateSlave(SlaveStruct *slaveStruct) {
     }
 }
 
-void terminateView(SatStruct *satStructs, int count, sem_t *solvedSemaphore) {
-    SatStruct *satStruct = satStructs + count;
-    satStruct->fileName = NULL;
+void terminateView(SatStruct *satStructs, int count, int size, sem_t *solvedSemaphore) {
+    // Si quedaron archivos sin resolver, una entrada vacia le indica a la vista que termine.
+    // Si se resolvieron todos, no hay una entrada libre: la vista termina sola al llegar a size.
+    if (count < size) {
+        SatStruct *satStruct = satStructs + count;
+        satStruct->fileName = NULL;
+        satStruct->fileNameLength = 0;
+    }
     sem_post(solvedSemaphore);
 }
 
@@ -240,12 +245,12 @@ void initializeAppStruct(AppStruct *appStruct, char **files, int filesSize) {
 
     // Map the shared memory
     char *map = mmap(NULL, appStruct->satStructsSize, PROT_READ | PROT_WRITE, MAP_SHARED, appStruct->shmfd, 0);
-    *((long*) map) = filesSize;
-    appStruct->satStructs = (SatStruct*) (map + sizeof(long));
-    if (appStruct->satStructs == MAP_FAILED) {
+    if (map == MAP_FAILED) {
         perror("Could not map shared memory");
         shutdown(appStruct, ERROR_MMAP_FAIL);
     }
+    *((long*) map) = filesSize;
+    appStruct->satStructs = (SatStruct*) (map + sizeof(long));
 
     // Create shared memory
     appStruct->fileNameShmMapName = calloc(sizeof(char), MAX_SHARED_MEMORY_NAME_LENGTH);
@@ -458,9 +463,9 @@ void shutdown(AppStruct *appStruct, int exitCode) {
     }
     if (appStruct->satStructs != NULL) {
         if (appStruct->viewSemaphore != NULL) {
-            terminateView(appStruct->satStructs, appStruct->filesSolved, appStruct->viewSemaphore);
+            terminateView(appStruct->satStructs, appStruct->filesSolved, appStruct->filesSize, appStruct->viewSemaphore);
         }
-        munmap(appStruct->satStructs, appStruct->satStructsSize);
+        munmap((char *) appStruct->satStructs - sizeof(long), appStruct->satStructsSize);
         appStruct->satStructs = NULL;
     }
     if (appStruct->viewSemaphore != NULL) {

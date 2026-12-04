@@ -38,7 +38,7 @@ int createAndOpenPipe(char *name);
 int sendFile(SlaveStruct *slaveStruct, char *fileName, long fileIndex);
 void processInput(int fd, SatStruct *satStruct, AppStruct *appStruct, SlaveStruct *slaveStruct);
 void terminateSlave(SlaveStruct *slaveStruct);
-void terminateView(SatStruct *satStructs, int count, sem_t *solvedSemaphore);
+void terminateView(SatStruct *satStructs, int count, int size, sem_t *solvedSemaphore);
 void initializeAppStruct(AppStruct *appStruct, char **files, int filesSize);
 void initializeSlaves(AppStruct *appStruct);
 void shutdown(AppStruct *appStruct, int exitCode);
