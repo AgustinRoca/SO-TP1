@@ -11,7 +11,8 @@
 #include "utils/utils.h"
 #include "slave.h"
 
-#define COMMAND_LENGTH 80
+// minisat prints small CPU times in exponent notation (9.5e-05 s)
+#define COMMAND_FORMAT "minisat %s | egrep \"Number of|CPU|SAT\" | egrep -o \"[0-9]+\\.?[0-9]*(e-?[0-9]+)?|(UN)?SAT\""
 
 int main(int argc, char **argv) {
     if (argc < 3) {
@@ -82,12 +83,13 @@ char *readFilepath(int pipefd, char *oldFilepath, sem_t *semaphore, long *fileId
 }
 
 int processFile(int pipefd, char *filepath, long fileId) {
-    char *command = malloc(COMMAND_LENGTH + strlen(filepath) + 1);
+    // Sized from the format: a fixed-size buffer overflowed once the pattern grew
+    int commandSize = snprintf(NULL, 0, COMMAND_FORMAT, filepath) + 1; // + \0
+    char *command = malloc(commandSize);
     if (command == NULL)
         return ERROR_ALLOC_MEMORY;
 
-    // minisat prints small CPU times in exponent notation (9.5e-05 s)
-    sprintf(command, "%s %s | %s","minisat", filepath, "egrep \"Number of|CPU|SAT\" | egrep -o \"[0-9]+\\.?[0-9]*(e-?[0-9]+)?|(UN)?SAT\"");
+    snprintf(command, commandSize, COMMAND_FORMAT, filepath);
     FILE *output = popen(command, "r");
     free(command);
     if (output == NULL)
