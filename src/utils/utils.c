@@ -26,7 +26,7 @@ void dumpResults(int fd, SatStruct *satStruct) {
         satStruct->fileName,
         satStruct->clauses,
         satStruct->variables,
-        satStruct->isSat == 0 ? "UNSAT" : "SAT",
+        satStruct->isSat == 0 ? "UNSAT" : satStruct->isSat == 1 ? "SAT" : "ERROR",
         satStruct->processingTime,
         satStruct->processedBySlaveID);
 }

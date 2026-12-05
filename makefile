@@ -20,7 +20,7 @@ src/view: src/view.o src/utils/utils.o
 
 clean:
 	rm -f src/*.o src/utils/*.o solve src/slave src/view solve_output.txt
-	rm -f /tmp/tp1SlavePipe*
+	rm -f /tmp/tp1SlavePipe* /dev/shm/sem.tp1SlaveSem* /dev/shm/sem.tp1ViewSem* /dev/shm/tp1View*
 
 test: all
 	sh test.sh

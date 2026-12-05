@@ -67,6 +67,8 @@ char *readFilepath(int pipefd, char *oldFilepath, sem_t *semaphore, long *fileId
 
     sem_wait(semaphore);
     char *data = readFromFile(pipefd);
+    if (data == NULL)
+        return NULL;
     char *separatorPointer = strchr(data, '\n');
     if (separatorPointer == NULL) {
         free(data);
@@ -84,23 +86,32 @@ int processFile(int pipefd, char *filepath, long fileId) {
     if (command == NULL)
         return ERROR_ALLOC_MEMORY;
 
-    sprintf(command, "%s %s | %s","minisat", filepath, "egrep \"Number of|CPU|SAT\" | egrep -o \"[0-9]+\\.?[0-9]*|(UN)?SAT\"");
+    // minisat prints small CPU times in exponent notation (9.5e-05 s)
+    sprintf(command, "%s %s | %s","minisat", filepath, "egrep \"Number of|CPU|SAT\" | egrep -o \"[0-9]+\\.?[0-9]*(e-?[0-9]+)?|(UN)?SAT\"");
     FILE *output = popen(command, "r");
     free(command);
+    if (output == NULL)
+        return ERROR_POPEN_FAIL;
 
-    int vars, clauses, isSat;
-    float cpuTime;
-    char sat[6]; // UNSAT + \0
-    fscanf(output, "%d\n%d\n%f\n%5s\n", &vars, &clauses, &cpuTime, sat);
-    isSat = (sat[0] == 'U')?0:(sat[0] == 'S')?1:-1;
+    // If minisat fails (missing file, minisat not installed...) the result is sent as an error (isSat = -1)
+    int vars = 0, clauses = 0, isSat = -1;
+    float cpuTime = 0;
+    char sat[6] = ""; // UNSAT + \0
+    if (fscanf(output, "%d\n%d\n%f\n%5s\n", &vars, &clauses, &cpuTime, sat) == 4) {
+        isSat = (strcmp(sat, "UNSAT") == 0) ? 0 : (strcmp(sat, "SAT") == 0) ? 1 : -1;
+    }
+    if (isSat == -1) {
+        vars = clauses = 0;
+        cpuTime = 0;
+    }
     pclose(output);
 
-    int size = sizeof(char) * (digits(vars) + 1 + digits(clauses) + 1 + digits((int) cpuTime) + 7 + digits(isSat) + 1 + digits(fileId) + 2);
+    int size = snprintf(NULL, 0, "%d\n%d\n%.5f\n%d\n%ld\n", vars, clauses, cpuTime, isSat, fileId) + 1; // + \0
     char *solutionData = malloc(size);
     if (solutionData == NULL)
         return ERROR_ALLOC_MEMORY;
-    
-    sprintf(solutionData, "%d\n%d\n%.5f\n%d\n%ld\n", vars, clauses, cpuTime, isSat, fileId);
+
+    snprintf(solutionData, size, "%d\n%d\n%.5f\n%d\n%ld\n", vars, clauses, cpuTime, isSat, fileId);
     sendSolution(pipefd, solutionData, size);
     free(solutionData);
     return ERROR_NO;

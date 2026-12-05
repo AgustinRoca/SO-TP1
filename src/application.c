@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 
 #include <math.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -12,7 +14,6 @@
 #include <sys/wait.h>
 #include <sys/types.h>
 #include <semaphore.h>
-#include <sys/select.h>
 
 #include "utils/slaveStruct.h"
 #include "utils/satStruct.h"
@@ -24,11 +25,29 @@
 #define SHARED_PIPE_SAT_READ_FILE "/tmp/tp1SlavePipeR"
 #define SHARED_SEMAPHORE_SAT_FILE "/tp1SlaveSem"
 #define OUT_FILE "./solve_output.txt"
+#define SLAVE_PATH "./src/slave"
 
-#define FILES_MIN_PERCENTAGE 0.05
 #define MAX_FILES_PER_SLAVE 2
 #define FILES_PER_SLAVE 10.0
 #define INFINITE_POLL -1
+
+static volatile sig_atomic_t interrupted = 0;
+
+static void onInterrupt(int signalNumber) {
+    interrupted = 1;
+}
+
+// Without SA_RESTART, so a Ctrl-C (or kill) interrupts poll() and the run cleans up its FIFOs, semaphores and shared memory
+static void handleInterrupts(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = onInterrupt;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    // A slave that already exited must not kill the application when it is told to stop
+    signal(SIGPIPE, SIG_IGN);
+}
 
 int main(int argc, char **argv) {
     AppStruct appStruct;
@@ -39,6 +58,7 @@ int main(int argc, char **argv) {
         exit(ERROR_NO_FILES);
     }
 
+    handleInterrupts();
     initializeAppStruct(&appStruct, argv + 1, appStruct.filesSize);
 
     // Para proceso Vista
@@ -47,10 +67,15 @@ int main(int argc, char **argv) {
 
     initializeSlaves(&appStruct);
 
-    // TODO: WAit for slaves to finish
     while (appStruct.filesSolved < appStruct.filesSize) {
+        if (interrupted) {
+            printError("Interrupted");
+            shutdown(&appStruct, ERROR_INTERRUPTED);
+        }
         int ready = poll(appStruct.pollfdStructs, appStruct.slavesQuantity, INFINITE_POLL);
         if (ready == -1) {
+            if (errno == EINTR)
+                continue;
             perror("Error waiting for slave response");
             shutdown(&appStruct, ERROR_WAITING_FOR_RESPONSE);
         } else if (ready != 0) {
@@ -58,9 +83,14 @@ int main(int argc, char **argv) {
                 SlaveStruct *slaveStruct = appStruct.slaveStructs + i;
                 struct pollfd *pollfdStruct = appStruct.pollfdStructs + i;
 
-                if (pollfdStruct->revents & POLLIN) {
-                    pollfdStruct->revents = 0;
-
+                if (!(pollfdStruct->revents & POLLIN) && (pollfdStruct->revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                    // The slave closed its end: fine once it has no files left, an error otherwise
+                    if (slaveStruct->filesSent > 0) {
+                        printError("A slave exited before returning all its results");
+                        shutdown(&appStruct, ERROR_SLAVE_DIED);
+                    }
+                    pollfdStruct->fd = -1;
+                } else if (pollfdStruct->revents & POLLIN) {
                     processInput(slaveStruct->readPipefd, appStruct.satStructs + appStruct.filesSolved, &appStruct, slaveStruct);
                     appStruct.filesSolved++;
                     
@@ -74,6 +104,7 @@ int main(int argc, char **argv) {
                         sem_post(slaveStruct->fileAvailableSemaphore);
                     } else if (slaveStruct->filesSent == 0) {
                         terminateSlave(slaveStruct);
+                        pollfdStruct->fd = -1; // poll() ignores negative fds, so the finished slave no longer wakes it up
                     }
                 }
             }
@@ -204,6 +235,7 @@ void initializeAppStruct(AppStruct *appStruct, char **files, int filesSize) {
 
     appStruct->slaveStructs = NULL;
     appStruct->slavesQuantity = 0;
+    appStruct->pollfdStructs = NULL;
 
     appStruct->satStructs = NULL;
 
@@ -300,13 +332,26 @@ void initializeAppStruct(AppStruct *appStruct, char **files, int filesSize) {
     }
 }
 
+// Names include the application's PID, so leftovers from an interrupted run never clash with a new one
+static char *slaveObjectName(const char *base, int width, int index) {
+    unsigned long pid = (unsigned long) getpid();
+    int length = snprintf(NULL, 0, "%s%lu_%0*d", base, pid, width, index);
+    char *name = malloc(length + 1);
+    if (name != NULL)
+        snprintf(name, length + 1, "%s%lu_%0*d", base, pid, width, index);
+    return name;
+}
+
 void initializeSlaves(AppStruct *appStruct) {
     int slavesQuantity = getSlavesQuantity(appStruct->filesSize);
     int filesPerSlave = getFilesPerSlaveQuantity(appStruct->filesSize);
     int slavesQuantityDigits = digits(slavesQuantity);
-    int fileAvailableSemaphoreNameLength = strlen(SHARED_SEMAPHORE_SAT_FILE);
-    int writePipeNameLength = strlen(SHARED_PIPE_SAT_WRITE_FILE);
-    int readPipeNameLength = strlen(SHARED_PIPE_SAT_READ_FILE);
+
+    // Opening a slave's FIFO blocks until the slave opens the other end, so a missing slave would hang the application
+    if (access(SLAVE_PATH, X_OK) == -1) {
+        perror("Could not find " SLAVE_PATH " (run the application from the repository root)");
+        shutdown(appStruct, ERROR_SLAVE_NOT_FOUND);
+    }
 
     appStruct->slaveStructs = calloc(slavesQuantity, sizeof(SlaveStruct));
     if (appStruct->slaveStructs == NULL) {
@@ -327,37 +372,26 @@ void initializeSlaves(AppStruct *appStruct) {
         appStruct->slavesQuantity += 1;
         slaveStruct->filesSent = 0;
         slaveStruct->terminated = 0;
+        // calloc leaves 0 (stdin) in the fds: mark them as not open so shutdownSlave doesn't use them
+        slaveStruct->writePipefd = -1;
+        slaveStruct->readPipefd = -1;
+        pollfdStruct->fd = -1;
 
         // Create Pipes Name
-        slaveStruct->writePipeName = malloc(sizeof(*(slaveStruct->writePipeName)) * (writePipeNameLength + slavesQuantityDigits + 1));
+        slaveStruct->writePipeName = slaveObjectName(SHARED_PIPE_SAT_WRITE_FILE, slavesQuantityDigits, i);
         if (slaveStruct->writePipeName == NULL) {
             printError("Error allocating memory for saving slave's write pipe name");
             shutdown(appStruct, ERROR_ALLOC_MEMORY);
         }
-        strcpy(slaveStruct->writePipeName, SHARED_PIPE_SAT_WRITE_FILE);
-        sprintf(slaveStruct->writePipeName + writePipeNameLength + slavesQuantityDigits - digits(i), "%d", i);
-        for (int j = 0; j < slavesQuantityDigits - digits(i); j++) {
-            slaveStruct->writePipeName[writePipeNameLength + j] = '0';
-        }
-        slaveStruct->readPipeName = malloc(sizeof(*(slaveStruct->readPipeName)) * (readPipeNameLength + slavesQuantityDigits + 1));
+        slaveStruct->readPipeName = slaveObjectName(SHARED_PIPE_SAT_READ_FILE, slavesQuantityDigits, i);
         if (slaveStruct->readPipeName == NULL) {
             printError("Error allocating memory for saving slave's read pipe name");
             shutdown(appStruct, ERROR_ALLOC_MEMORY);
         }
-        strcpy(slaveStruct->readPipeName, SHARED_PIPE_SAT_READ_FILE);
-        sprintf(slaveStruct->readPipeName + readPipeNameLength + slavesQuantityDigits - digits(i), "%d", i);
-        for (int j = 0; j < slavesQuantityDigits - digits(i); j++) {
-            slaveStruct->readPipeName[readPipeNameLength + j] = '0';
-        }
-        slaveStruct->fileAvailableSemaphoreName = malloc(sizeof(*(slaveStruct->fileAvailableSemaphoreName)) * (fileAvailableSemaphoreNameLength + slavesQuantityDigits + 1));
+        slaveStruct->fileAvailableSemaphoreName = slaveObjectName(SHARED_SEMAPHORE_SAT_FILE, slavesQuantityDigits, i);
         if (slaveStruct->fileAvailableSemaphoreName == NULL) {
             printError("Error allocating memory for saving slave's semaphore name");
             shutdown(appStruct, ERROR_ALLOC_MEMORY);
-        }
-        strcpy(slaveStruct->fileAvailableSemaphoreName, SHARED_SEMAPHORE_SAT_FILE);
-        sprintf(slaveStruct->fileAvailableSemaphoreName + fileAvailableSemaphoreNameLength + slavesQuantityDigits - digits(i), "%d", i);
-        for (int j = 0; j < slavesQuantityDigits - digits(i); j++) {
-            slaveStruct->fileAvailableSemaphoreName[fileAvailableSemaphoreNameLength + j] = '0';
         }
 
         // Create FIFO (named pipe)
@@ -372,9 +406,10 @@ void initializeSlaves(AppStruct *appStruct) {
         }
 
         // Create semaphore
-        slaveStruct->fileAvailableSemaphore = sem_open(slaveStruct->fileAvailableSemaphoreName, O_CREAT | O_RDWR, READ_AND_WRITE_PERM, 0);
+        slaveStruct->fileAvailableSemaphore = sem_open(slaveStruct->fileAvailableSemaphoreName, O_CREAT | O_EXCL | O_RDWR, READ_AND_WRITE_PERM, 0);
         if (slaveStruct->fileAvailableSemaphore == SEM_FAILED) {
             perror("Could not create shared semaphore");
+            slaveStruct->fileAvailableSemaphore = NULL;
             shutdown(appStruct, ERROR_SEMOPEN_FAIL);
         }
         
@@ -408,11 +443,10 @@ void initializeSlaves(AppStruct *appStruct) {
         } else {
             // Hijo --> Instanciar cada slave (ver enunciado)
             char *arguments[4] = {slaveStruct->writePipeName, slaveStruct->readPipeName, slaveStruct->fileAvailableSemaphoreName, NULL};
-            if (execvp("./src/slave", arguments) == -1) {
-                printf("Error slave\n");
-                exit(1);
-                // Error. TERMINAR
-            }
+            signal(SIGPIPE, SIG_DFL); // the slave should still die if the application is gone
+            execv(SLAVE_PATH, arguments);
+            perror("Could not start " SLAVE_PATH);
+            _exit(1);
         }
     }
 }
@@ -421,7 +455,6 @@ void shutdownSlave(SlaveStruct *slaveStruct) {
     if (slaveStruct->writePipefd != -1) {
         terminateSlave(slaveStruct);
         close(slaveStruct->writePipefd);
-        remove(slaveStruct->writePipeName);
         slaveStruct->writePipefd = -1;
     }
     if (slaveStruct->fileAvailableSemaphore != NULL) {
@@ -435,14 +468,16 @@ void shutdownSlave(SlaveStruct *slaveStruct) {
     }
     if (slaveStruct->readPipefd != -1) {
         close(slaveStruct->readPipefd);
-        remove(slaveStruct->readPipeName);
         slaveStruct->readPipefd = -1;
     }
+    // Remove the FIFOs even if they were never opened (an error or an interrupt during start-up)
     if (slaveStruct->writePipeName != NULL) {
+        remove(slaveStruct->writePipeName);
         free(slaveStruct->writePipeName);
         slaveStruct->writePipeName = NULL;
     }
     if (slaveStruct->readPipeName != NULL) {
+        remove(slaveStruct->readPipeName);
         free(slaveStruct->readPipeName);
         slaveStruct->readPipeName = NULL;
     }

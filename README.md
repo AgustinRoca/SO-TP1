@@ -4,9 +4,10 @@ First assignment (TP1) for Operating Systems (Sistemas Operativos) at ITBA, seco
 
 An application process distributes CNF files among several slave processes, each of which runs `minisat` on the files
 it receives and sends back the number of variables, the number of clauses, the processing time and whether the formula is
-satisfiable. The application writes every result to `solve_output.txt` and also publishes it in shared memory, where a
-separate view process can read and print it while the run is in progress. The processes communicate through named pipes
-(application and slaves), POSIX shared memory and named semaphores (application and view). The report is in
+satisfiable (or `ERROR` if minisat couldn't solve it, for example a missing file). Each result is published in shared
+memory as it arrives, where a separate view process can read and print it while the run is in progress, and they are all
+written to `solve_output.txt` at the end. The application and the slaves communicate through named pipes and one named
+semaphore per slave; the application and the view through POSIX shared memory and a named semaphore. The report is in
 `Informe.pdf` (Spanish).
 
 Authors: Agustín Roca ([@AgustinRoca](https://github.com/AgustinRoca)), Nicolás Britos
@@ -26,12 +27,14 @@ make
 ./solve cnf/*.cnf | ./src/view    # same, and the view prints them as they arrive
 ```
 
-Run it from the repository root: the application starts the slaves as `./src/slave`. The application prints its PID on
-standard output, which is how the view finds it; the view can also be started from another terminal with
-`./src/view <pid>`.
+Run it from the repository root: the application starts the slaves as `./src/slave`, and stops with an error if it
+can't find it. The application prints its PID on standard output, which is how the view finds it; the view can also be
+started from another terminal with `./src/view <pid>`, but only while the run is in progress, since the application
+removes the shared memory when it finishes. Ctrl-C stops a run and removes its FIFOs, semaphores and shared memory.
 
-`make test` solves a subset of the files and checks the results. `make clean` removes the build outputs and any FIFOs
-left in `/tmp`.
+`make test` solves a subset of the files and checks each file's result, then checks a missing file, a run started from
+another directory and an interrupted run. `make clean` removes the build outputs and any FIFOs, semaphores or shared
+memory left behind by a run that was killed.
 
 ## Contents
 
